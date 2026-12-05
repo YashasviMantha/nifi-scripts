@@ -13,7 +13,7 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.3-alpha'
+        version = '0.0.4-alpha'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -139,9 +139,11 @@ class ImmichFoodClassification(FlowFileTransform):
 
     def pull_asset(self, asset_id):
         response = requests.get(
-            f"{self.immich_api_endpoint}/api/assets/{asset_id}",
-            headers={"Authorization": f"Bearer {self.immich_read_only_token}"}
+            f"{self.immich_api_endpoint.rstrip('/')}/api/assets/{asset_id}/original",
+            headers={"x-api-key": self.immich_read_only_token}
         )
+        if response.status_code != 200:
+            self.logger.error(f"Immich asset download failed: {response.status_code} {response.text}")
         response.raise_for_status()
         return response.content
 
