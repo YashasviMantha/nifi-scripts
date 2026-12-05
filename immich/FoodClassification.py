@@ -13,7 +13,7 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.1-alpha'
+        version = '0.0.2-alpha'
     
     LLM_API_URL = PropertyDescriptor(
         name="API Endpoint",
@@ -61,16 +61,26 @@ class ImmichFoodClassification(FlowFileTransform):
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
 
-    def onScheduled(self, context):
-        self.LLM_API_URL   = context.getProperty(self.LLM_API_URL).getValue()
-        self.LLM_API_TOKEN = context.getProperty(self.LLM_API_TOKEN).getValue()
-        self.LLM_MODEL_NAME     = context.getProperty(self.LLM_MODEL_NAME).getValue()
-        self.LLM_PROMPT    = context.getProperty(self.LLM_PROMPT).getValue()
-        self.IMMICH_API_ENDPOINT   = context.getProperty(self.IMMICH_API_ENDPOINT).getValue()
-        self.IMMICH_READ_ONLY_TOKEN = context.getProperty(self.IMMICH_READ_ONLY_TOKEN).getValue()
-
     def __init__(self, **kwargs):
         pass
+
+    def getPropertyDescriptors(self):
+        return [
+            self.LLM_API_URL,
+            self.LLM_API_TOKEN,
+            self.LLM_MODEL_NAME,
+            self.LLM_PROMPT,
+            self.IMMICH_API_ENDPOINT,
+            self.IMMICH_READ_ONLY_TOKEN,
+        ]
+
+    def onScheduled(self, context):
+        self.llm_api_url = context.getProperty(self.LLM_API_URL).evaluateAttributeExpressions().getValue()
+        self.llm_api_token = context.getProperty(self.LLM_API_TOKEN).getValue()
+        self.llm_model_name = context.getProperty(self.LLM_MODEL_NAME).getValue()
+        self.llm_prompt = context.getProperty(self.LLM_PROMPT).getValue()
+        self.immich_api_endpoint = context.getProperty(self.IMMICH_API_ENDPOINT).evaluateAttributeExpressions().getValue()
+        self.immich_read_only_token = context.getProperty(self.IMMICH_READ_ONLY_TOKEN).getValue()
 
     def get_image_base64_str(self, content):
         with content as image:
@@ -100,8 +110,8 @@ class ImmichFoodClassification(FlowFileTransform):
             return "NA"
 
     def classify_image_as_food(self, base_64_img):
-        messages = [{"role": "user", "content": self.LLM_PROMPT, "images": [base_64_img]}]
-        resp = requests.post(self.LLM_API_URL, json={"model": self.LLM_MODEL, "messages": messages, "stream": False})
+        messages = [{"role": "user", "content": self.llm_prompt, "images": [base_64_img]}]
+        resp = requests.post(self.llm_api_url, json={"model": self.llm_model_name, "messages": messages, "stream": False})
 
         if resp.status_code == 200:
             r = resp.json()     
@@ -112,8 +122,8 @@ class ImmichFoodClassification(FlowFileTransform):
 
     def pull_asset(self, asset_id):
         response = requests.get(
-            f"{self.IMMICH_API_ENDPOINT}/api/assets/{asset_id}",
-            headers={"Authorization": f"Bearer {self.IMMICH_READ_ONLY_TOKEN}"}
+            f"{self.immich_api_endpoint}/api/assets/{asset_id}",
+            headers={"Authorization": f"Bearer {self.immich_read_only_token}"}
         )
         response.raise_for_status()
         return response.content
