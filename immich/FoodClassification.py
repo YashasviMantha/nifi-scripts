@@ -13,7 +13,7 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.4-alpha'
+        version = '0.0.5-alpha'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -106,8 +106,7 @@ class ImmichFoodClassification(FlowFileTransform):
         elif asset_name.endswith(("jpg", "jpeg")):
             return self.get_image_base64_str(content=BytesIO(asset_bytes))
         else:
-            print(f"image not supported, {asset_name}")
-            return "NA"
+            raise ValueError(f"Unsupported image type: {asset_name}")
 
     def get_chat_completions_url(self):
         url = self.llm_api_url.rstrip("/")
@@ -132,38 +131,47 @@ class ImmichFoodClassification(FlowFileTransform):
             },
             json={"model": self.llm_model_name, "messages": messages, "stream": False},
         )
-        if resp.status_code != 200:
-            self.logger.error(f"LLM call failed: {resp.status_code} {resp.text}")
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        content = resp.json()["choices"][0]["message"].get("content")
+        if not content:
+            raise ValueError(f"LLM returned no content: {resp.text[:1000]}")
+        return content
 
     def pull_asset(self, asset_id):
         response = requests.get(
             f"{self.immich_api_endpoint.rstrip('/')}/api/assets/{asset_id}/original",
             headers={"x-api-key": self.immich_read_only_token}
         )
-        if response.status_code != 200:
-            self.logger.error(f"Immich asset download failed: {response.status_code} {response.text}")
         response.raise_for_status()
         return response.content
 
     def transform(self, context, flowfile):
-        raw_flow_file_bytes = flowfile.getContentsAsBytes()
-        flowfile_contents = raw_flow_file_bytes.decode('utf-8')
-        flowfile_data = json.loads(flowfile_contents)
+        asset_file_name = None
+        try:
+            flowfile_data = json.loads(flowfile.getContentsAsBytes().decode('utf-8'))
+            asset_id = flowfile_data['data']['asset']['id']
+            asset_file_name = flowfile_data['data']['asset']['originalFileName'].lower()
 
+            if not asset_file_name.endswith(("heic", "jpg", "jpeg")):
+                return self.fail(f"Unsupported image type: {asset_file_name}", asset_file_name)
 
-
-        asset_id = flowfile_data['data']['asset']['id']
-        asset_file_name = flowfile_data['data']['asset']['originalFileName'].lower()
-
-        if asset_file_name.endswith(("heic", "jpg", "jpeg")):
             image_bytes = self.pull_asset(asset_id)
             image_bytes_base64 = self.convert_asset_to_base64(image_bytes, asset_file_name)
             classification_result = self.classify_image_as_food(image_bytes_base64)
-            return FlowFileTransformResult(relationship = "success", contents = classification_result)
-        else:
-            print(f"image not supported, {asset_file_name}")
-            return FlowFileTransformResult(relationship = "failure", contents = json.dumps({"error": "image not supported"}))
+            return FlowFileTransformResult(relationship="success", contents=classification_result)
+        except Exception as e:
+            detail = f"{type(e).__name__}: {e}"
+            response = getattr(e, "response", None)
+            if response is not None:
+                detail += f" | response body: {response.text[:1000]}"
+            return self.fail(detail, asset_file_name)
+
+    def fail(self, message, asset_file_name):
+        self.logger.error(f"ImmichFoodClassification failed for '{asset_file_name}': {message}")
+        # Original content is kept unchanged on failure; error details go into attributes
+        return FlowFileTransformResult(
+            relationship="failure",
+            attributes={"error.message": message[:4000]},
+        )
 
 
