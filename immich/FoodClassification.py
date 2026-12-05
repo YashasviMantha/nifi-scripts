@@ -9,14 +9,13 @@ from io import BytesIO
 
 pillow_heif.register_heif_opener()
 
-class WriteHelloWorld(FlowFileTransform):
+class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
         version = '0.0.1-alpha'
-        dependencies = ['requests', 'Pillow', 'pillow-heif', 'json']
     
-    LLM_API = PropertyDescriptor(
+    LLM_API_URL = PropertyDescriptor(
         name="API Endpoint",
         description="Endpoint URL or value sourced from a Parameter Context",
         required=True,
@@ -61,6 +60,14 @@ class WriteHelloWorld(FlowFileTransform):
         validators=[StandardValidators.NON_EMPTY_VALIDATOR],
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
+
+    def onScheduled(self, context):
+        self.LLM_API_URL   = context.getProperty(self.LLM_API_URL).getValue()
+        self.LLM_API_TOKEN = context.getProperty(self.LLM_API_TOKEN).getValue()
+        self.LLM_MODEL_NAME     = context.getProperty(self.LLM_MODEL_NAME).getValue()
+        self.LLM_PROMPT    = context.getProperty(self.LLM_PROMPT).getValue()
+        self.IMMICH_API_ENDPOINT   = context.getProperty(self.IMMICH_API_ENDPOINT).getValue()
+        self.IMMICH_READ_ONLY_TOKEN = context.getProperty(self.IMMICH_READ_ONLY_TOKEN).getValue()
 
     def __init__(self, **kwargs):
         pass
