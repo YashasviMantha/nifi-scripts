@@ -3,22 +3,18 @@ from nifiapi.properties import PropertyDescriptor, StandardValidators, Expressio
 import requests
 import base64
 import json
-from PIL import Image
-import pillow_heif
-from io import BytesIO
-
-pillow_heif.register_heif_opener()
 
 class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.5-alpha'
+        version = '0.0.6-alpha'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
         description="LiteLLM (OpenAI-compatible) base URL, e.g. http://litellm:4000 or http://litellm:4000/v1. '/chat/completions' is appended if missing.",
         required=True,
+        default_value="#{llmlite.url}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR],
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
@@ -28,6 +24,7 @@ class ImmichFoodClassification(FlowFileTransform):
         description="LiteLLM API key (sent as a Bearer token), sourced from a Parameter Context",
         required=True,
         sensitive=True,
+        default_value="#{llmlite.token}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -35,6 +32,7 @@ class ImmichFoodClassification(FlowFileTransform):
         name="Classification Model Name",
         description="Name of the model to use for classification",
         required=True,
+        default_value="gemma:27b",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -42,6 +40,12 @@ class ImmichFoodClassification(FlowFileTransform):
         name="Prompt",
         description="Prompt to use for classification",
         required=True,
+        default_value=(
+            "Is the main subject of this image food? "
+            "Note: the image can have multiple food dishes. "
+            "But the food should be the majority of the image not a person etc. "
+            "Just say Yes/No"
+        ),
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -50,6 +54,7 @@ class ImmichFoodClassification(FlowFileTransform):
         description="Read-only token for Immich API",
         required=True,
         sensitive=True,
+        default_value="#{immich.token}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -57,6 +62,7 @@ class ImmichFoodClassification(FlowFileTransform):
         name="Immich API Endpoint",
         description="Endpoint URL for Immich API",
         required=True,
+        default_value="#{immich.url}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR],
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
@@ -82,31 +88,6 @@ class ImmichFoodClassification(FlowFileTransform):
         self.immich_api_endpoint = context.getProperty(self.IMMICH_API_ENDPOINT).evaluateAttributeExpressions().getValue()
         self.immich_read_only_token = context.getProperty(self.IMMICH_READ_ONLY_TOKEN).getValue()
 
-    def get_image_base64_str(self, content):
-        with content as image:
-            raw_bytes = image.read()
-            base64_str = base64.b64encode(raw_bytes)
-            base64_str = base64_str.decode("utf-8")
-            return base64_str
-
-
-    def get_heic_base64_str(self, content):
-        image = Image.open(content)
-        buffer = BytesIO()
-        image.convert("RGB").save(buffer, format='JPEG', quality=95)
-
-        jpg_bytes = buffer.getvalue()
-        base64_en = base64.b64encode(jpg_bytes)
-        base64_en = base64_en.decode("utf-8")
-        return base64_en
-
-    def convert_asset_to_base64(self, asset_bytes, asset_name):
-        if asset_name.endswith("heic"):
-            return self.get_heic_base64_str(content=BytesIO(asset_bytes))
-        elif asset_name.endswith(("jpg", "jpeg")):
-            return self.get_image_base64_str(content=BytesIO(asset_bytes))
-        else:
-            raise ValueError(f"Unsupported image type: {asset_name}")
 
     def get_chat_completions_url(self):
         url = self.llm_api_url.rstrip("/")
@@ -137,9 +118,11 @@ class ImmichFoodClassification(FlowFileTransform):
             raise ValueError(f"LLM returned no content: {resp.text[:1000]}")
         return content
 
-    def pull_asset(self, asset_id):
+    def pull_asset_preview(self, asset_id):
+        # Immich-generated JPEG preview (~1440px by default); requires the asset.view permission
         response = requests.get(
-            f"{self.immich_api_endpoint.rstrip('/')}/api/assets/{asset_id}/original",
+            f"{self.immich_api_endpoint.rstrip('/')}/api/assets/{asset_id}/thumbnail",
+            params={"size": "preview"},
             headers={"x-api-key": self.immich_read_only_token}
         )
         response.raise_for_status()
@@ -152,11 +135,11 @@ class ImmichFoodClassification(FlowFileTransform):
             asset_id = flowfile_data['data']['asset']['id']
             asset_file_name = flowfile_data['data']['asset']['originalFileName'].lower()
 
-            if not asset_file_name.endswith(("heic", "jpg", "jpeg")):
+            if not asset_file_name.endswith(("heic", "heif", "jpg", "jpeg", "png", "webp", "avif", "tif", "tiff", "dng", "raw", "cr2", "nef", "arw")):
                 return self.fail(f"Unsupported image type: {asset_file_name}", asset_file_name)
 
-            image_bytes = self.pull_asset(asset_id)
-            image_bytes_base64 = self.convert_asset_to_base64(image_bytes, asset_file_name)
+            image_bytes = self.pull_asset_preview(asset_id)
+            image_bytes_base64 = base64.b64encode(image_bytes).decode("utf-8")
             classification_result = self.classify_image_as_food(image_bytes_base64)
             return FlowFileTransformResult(relationship="success", contents=classification_result)
         except Exception as e:
