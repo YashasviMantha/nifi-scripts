@@ -13,26 +13,26 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.2-alpha'
+        version = '0.0.3-alpha'
     
     LLM_API_URL = PropertyDescriptor(
-        name="API Endpoint",
-        description="Endpoint URL or value sourced from a Parameter Context",
+        name="LLM API Endpoint",
+        description="LiteLLM (OpenAI-compatible) base URL, e.g. http://litellm:4000 or http://litellm:4000/v1. '/chat/completions' is appended if missing.",
         required=True,
         validators=[StandardValidators.NON_EMPTY_VALIDATOR],
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
 
     LLM_API_TOKEN = PropertyDescriptor(
-        name="API Token",
-        description="Sensitive token sourced from a Parameter Context",
+        name="LLM API Token",
+        description="LiteLLM API key (sent as a Bearer token), sourced from a Parameter Context",
         required=True,
         sensitive=True,
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
     LLM_MODEL_NAME = PropertyDescriptor(
-        name="Model Name",
+        name="Classification Model Name",
         description="Name of the model to use for classification",
         required=True,
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
@@ -109,16 +109,33 @@ class ImmichFoodClassification(FlowFileTransform):
             print(f"image not supported, {asset_name}")
             return "NA"
 
-    def classify_image_as_food(self, base_64_img):
-        messages = [{"role": "user", "content": self.llm_prompt, "images": [base_64_img]}]
-        resp = requests.post(self.llm_api_url, json={"model": self.llm_model_name, "messages": messages, "stream": False})
+    def get_chat_completions_url(self):
+        url = self.llm_api_url.rstrip("/")
+        if not url.endswith("/chat/completions"):
+            url = f"{url}/chat/completions"
+        return url
 
-        if resp.status_code == 200:
-            r = resp.json()     
-            return r['message']['content']
-        else:
-            print(resp.status_code)
-            print(resp.text)
+    def classify_image_as_food(self, base_64_img):
+        # OpenAI-compatible payload, as accepted by the LiteLLM proxy
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": self.llm_prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base_64_img}"}},
+            ],
+        }]
+        resp = requests.post(
+            self.get_chat_completions_url(),
+            headers={
+                "Authorization": f"Bearer {self.llm_api_token}",
+                "Content-Type": "application/json",
+            },
+            json={"model": self.llm_model_name, "messages": messages, "stream": False},
+        )
+        if resp.status_code != 200:
+            self.logger.error(f"LLM call failed: {resp.status_code} {resp.text}")
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
 
     def pull_asset(self, asset_id):
         response = requests.get(
