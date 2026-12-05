@@ -1,13 +1,133 @@
 from nifiapi.flowfiletransform import FlowFileTransform, FlowFileTransformResult
+from nifiapi.properties import PropertyDescriptor, StandardValidators, ExpressionLanguageScope
+import requests
+import base64
+import json
+from PIL import Image
+import pillow_heif
+from io import BytesIO
+
+pillow_heif.register_heif_opener()
 
 class WriteHelloWorld(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.1-SNAPSHOT'
+        version = '0.0.1-alpha'
+        dependencies = ['requests', 'Pillow', 'pillow-heif', 'json']
+    
+    LLM_API = PropertyDescriptor(
+        name="API Endpoint",
+        description="Endpoint URL or value sourced from a Parameter Context",
+        required=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR],
+        expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
+    )
+
+    LLM_API_TOKEN = PropertyDescriptor(
+        name="API Token",
+        description="Sensitive token sourced from a Parameter Context",
+        required=True,
+        sensitive=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR]
+    )
+
+    LLM_MODEL_NAME = PropertyDescriptor(
+        name="Model Name",
+        description="Name of the model to use for classification",
+        required=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR]
+    )
+
+    LLM_PROMPT = PropertyDescriptor(
+        name="Prompt",
+        description="Prompt to use for classification",
+        required=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR]
+    )
+
+    IMMICH_READ_ONLY_TOKEN = PropertyDescriptor(
+        name="Immich Read-Only Token",
+        description="Read-only token for Immich API",
+        required=True,
+        sensitive=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR]
+    )
+
+    IMMICH_API_ENDPOINT = PropertyDescriptor(
+        name="Immich API Endpoint",
+        description="Endpoint URL for Immich API",
+        required=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR],
+        expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
+    )
 
     def __init__(self, **kwargs):
         pass
 
+    def get_image_base64_str(self, content):
+        with content as image:
+            raw_bytes = image.read()
+            base64_str = base64.b64encode(raw_bytes)
+            base64_str = base64_str.decode("utf-8")
+            return base64_str
+
+
+    def get_heic_base64_str(self, content):
+        image = Image.open(content)
+        buffer = BytesIO()
+        image.convert("RGB").save(buffer, format='JPEG', quality=95)
+
+        jpg_bytes = buffer.getvalue()
+        base64_en = base64.b64encode(jpg_bytes)
+        base64_en = base64_en.decode("utf-8")
+        return base64_en
+
+    def convert_asset_to_base64(self, asset_bytes, asset_name):
+        if asset_name.endswith("heic"):
+            return self.get_heic_base64_str(content=BytesIO(asset_bytes))
+        elif asset_name.endswith(("jpg", "jpeg")):
+            return self.get_image_base64_str(content=BytesIO(asset_bytes))
+        else:
+            print(f"image not supported, {asset_name}")
+            return "NA"
+
+    def classify_image_as_food(self, base_64_img):
+        messages = [{"role": "user", "content": self.LLM_PROMPT, "images": [base_64_img]}]
+        resp = requests.post(self.LLM_API_URL, json={"model": self.LLM_MODEL, "messages": messages, "stream": False})
+
+        if resp.status_code == 200:
+            r = resp.json()     
+            return r['message']['content']
+        else:
+            print(resp.status_code)
+            print(resp.text)
+
+    def pull_asset(self, asset_id):
+        response = requests.get(
+            f"{self.IMMICH_API_ENDPOINT}/api/assets/{asset_id}",
+            headers={"Authorization": f"Bearer {self.IMMICH_READ_ONLY_TOKEN}"}
+        )
+        response.raise_for_status()
+        return response.content
+
     def transform(self, context, flowfile):
-        return FlowFileTransformResult(relationship = "success", contents = "Hello World", attributes = {"greeting": "hello"})
+        raw_flow_file_bytes = flowfile.getContentsAsBytes()
+        flowfile_contents = raw_flow_file_bytes.decode('utf-8')
+        flowfile_data = json.loads(flowfile_contents)
+
+
+
+        asset_id = flowfile_data['data']['asset']['id']
+        asset_file_name = flowfile_data['data']['asset']['originalFileName'].lower()
+
+        if asset_file_name.endswith(("heic", "jpg", "jpeg")):
+            image_bytes = self.pull_asset(asset_id)
+            image_bytes_base64 = self.convert_asset_to_base64(image_bytes, asset_file_name)
+            classification_result = self.classify_image_as_food(image_bytes_base64)
+            return FlowFileTransformResult(relationship = "success", contents = classification_result)
+        else:
+            print(f"image not supported, {asset_file_name}")
+            return FlowFileTransformResult(relationship = "failure", contents = json.dumps({"error": "image not supported"}))
+
+
