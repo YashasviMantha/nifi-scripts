@@ -1,8 +1,9 @@
+import base64
+import json
+
 from nifiapi.flowfiletransform import FlowFileTransform, FlowFileTransformResult
 from nifiapi.properties import PropertyDescriptor, StandardValidators, ExpressionLanguageScope
 import requests
-import base64
-import json
 
 HTTP_TIMEOUT_SECONDS = 300
 
@@ -10,7 +11,7 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.1-beta'
+        version = '0.0.2-beta'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -144,14 +145,19 @@ class ImmichFoodClassification(FlowFileTransform):
         return response.content
 
     def add_asset_to_album(self, asset_id):
-        response = requests.post(
-            f"{self.immich_api_endpoint}/api/albums/{self.album_id}/assets",
+        # addAssetsToAlbums: https://api.immich.app/endpoints/albums/addAssetsToAlbums
+        response = requests.put(
+            f"{self.immich_api_endpoint}/api/albums/assets",
             headers={"x-api-key": self.immich_token},
-            json={"assetIds": [asset_id]},
+            json={"albumIds": [self.album_id], "assetIds": [asset_id]},
             timeout=HTTP_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+        # Immich returns 200 with success=false on failure; an asset already in the album is not an error
+        if not result.get("success") and result.get("error") != "duplicate":
+            raise RuntimeError(f"Immich failed to add asset to album: {result}")
+        return result
 
     def transform(self, context, flowfile):
         asset_file_name = None
@@ -168,8 +174,7 @@ class ImmichFoodClassification(FlowFileTransform):
             model_response = self.classify_image_as_food(image_bytes_base64)
             is_food = model_response.strip().lower() == 'yes'
 
-            if is_food:
-                self.add_asset_to_album(asset_id)
+            album_response = self.add_asset_to_album(asset_id) if is_food else None
 
             result = {
                 "asset_id": asset_id,
@@ -181,6 +186,7 @@ class ImmichFoodClassification(FlowFileTransform):
                 "added_to_album": is_food,
                 "album_name": self.album_name,
                 "album_id": self.album_id,
+                "album_response": album_response,
             }
             # Attributes can only be set via the result; the input flowfile is read-only
             return FlowFileTransformResult(
