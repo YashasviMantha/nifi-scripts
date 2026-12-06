@@ -8,13 +8,12 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.6-alpha'
+        version = '0.0.1-beta'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
         description="LiteLLM (OpenAI-compatible) base URL, e.g. http://litellm:4000 or http://litellm:4000/v1. '/chat/completions' is appended if missing.",
         required=True,
-        default_value="#{llmlite.url}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR],
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
@@ -24,7 +23,6 @@ class ImmichFoodClassification(FlowFileTransform):
         description="LiteLLM API key (sent as a Bearer token), sourced from a Parameter Context",
         required=True,
         sensitive=True,
-        default_value="#{llmlite.token}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -32,7 +30,6 @@ class ImmichFoodClassification(FlowFileTransform):
         name="Classification Model Name",
         description="Name of the model to use for classification",
         required=True,
-        default_value="gemma:27b",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -40,12 +37,6 @@ class ImmichFoodClassification(FlowFileTransform):
         name="Prompt",
         description="Prompt to use for classification",
         required=True,
-        default_value=(
-            "Is the main subject of this image food? "
-            "Note: the image can have multiple food dishes. "
-            "But the food should be the majority of the image not a person etc. "
-            "Just say Yes/No"
-        ),
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -54,7 +45,6 @@ class ImmichFoodClassification(FlowFileTransform):
         description="Read-only token for Immich API",
         required=True,
         sensitive=True,
-        default_value="#{immich.token}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
@@ -62,7 +52,6 @@ class ImmichFoodClassification(FlowFileTransform):
         name="Immich API Endpoint",
         description="Endpoint URL for Immich API",
         required=True,
-        default_value="#{immich.url}",
         validators=[StandardValidators.NON_EMPTY_VALIDATOR],
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
@@ -81,16 +70,29 @@ class ImmichFoodClassification(FlowFileTransform):
         ]
 
     def onScheduled(self, context):
-        self.llm_api_url = context.getProperty(self.LLM_API_URL).evaluateAttributeExpressions().getValue()
+        self.llm_api_url = context.getProperty(self.LLM_API_URL).evaluateAttributeExpressions().getValue().rstrip("/")
         self.llm_api_token = context.getProperty(self.LLM_API_TOKEN).getValue()
         self.llm_model_name = context.getProperty(self.LLM_MODEL_NAME).getValue()
         self.llm_prompt = context.getProperty(self.LLM_PROMPT).getValue()
-        self.immich_api_endpoint = context.getProperty(self.IMMICH_API_ENDPOINT).evaluateAttributeExpressions().getValue()
+        self.immich_api_endpoint = context.getProperty(self.IMMICH_API_ENDPOINT).evaluateAttributeExpressions().getValue().rstrip('/')
         self.immich_read_only_token = context.getProperty(self.IMMICH_READ_ONLY_TOKEN).getValue()
+        self.album_name = context.getProperty(self.ALBUM_NAME).getValue()
+        self.album_id = self.resolve_album_id(self.album_name)
 
+    def resolve_album_id(self, album_name):
+        response = requests.get(
+            f"{self.immich_api_endpoint}/api/albums",
+            headers={"x-api-key": self.immich_read_only_token}
+        )
+        response.raise_for_status()
+        albums = response.json()
+        for album in albums:
+            if album.get("name") == album_name:
+                return album.get("id")
+        raise ValueError(f"Album with name '{album_name}' not found")
 
     def get_chat_completions_url(self):
-        url = self.llm_api_url.rstrip("/")
+        url = self.llm_api_url
         if not url.endswith("/chat/completions"):
             url = f"{url}/chat/completions"
         return url
@@ -121,12 +123,21 @@ class ImmichFoodClassification(FlowFileTransform):
     def pull_asset_preview(self, asset_id):
         # Immich-generated JPEG preview (~1440px by default); requires the asset.view permission
         response = requests.get(
-            f"{self.immich_api_endpoint.rstrip('/')}/api/assets/{asset_id}/thumbnail",
+            f"{self.immich_api_endpoint}/api/assets/{asset_id}/thumbnail",
             params={"size": "preview"},
             headers={"x-api-key": self.immich_read_only_token}
         )
         response.raise_for_status()
         return response.content
+
+    def add_asset_to_album(self, asset_id):
+        response = requests.post(
+            f"{self.immich_api_endpoint}/api/albums/{self.album_id}/assets",
+            headers={"x-api-key": self.immich_read_only_token},
+            json={"assetIds": [asset_id]}
+        )
+        response.raise_for_status()
+        return response.json()
 
     def transform(self, context, flowfile):
         asset_file_name = None
@@ -141,7 +152,18 @@ class ImmichFoodClassification(FlowFileTransform):
             image_bytes = self.pull_asset_preview(asset_id)
             image_bytes_base64 = base64.b64encode(image_bytes).decode("utf-8")
             classification_result = self.classify_image_as_food(image_bytes_base64)
-            return FlowFileTransformResult(relationship="success", contents=classification_result)
+            
+            if classification_result.strip().lower() == 'yes':
+                self.add_asset_to_album(asset_id)
+            # Attributes can only be set via the result; the input flowfile is read-only
+            return FlowFileTransformResult(
+                relationship="success",
+                contents=classification_result,
+                attributes={
+                    "classification.result": classification_result,
+                    "classification.model": self.llm_model_name,
+                },
+            )
         except Exception as e:
             detail = f"{type(e).__name__}: {e}"
             response = getattr(e, "response", None)
