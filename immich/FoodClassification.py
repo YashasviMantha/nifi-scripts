@@ -11,7 +11,7 @@ class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.2-beta'
+        version = '0.0.3-beta'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -99,9 +99,13 @@ class ImmichFoodClassification(FlowFileTransform):
         response.raise_for_status()
         albums = response.json()
         for album in albums:
-            if album.get("name") == album_name:
+            if album.get("albumName") == album_name:
                 return album.get("id")
-        raise ValueError(f"Album with name '{album_name}' not found")
+        available = sorted(repr(album.get("albumName")) for album in albums)
+        raise ValueError(
+            f"Album with name {album_name!r} not found (exact, case-sensitive match). "
+            f"Albums visible to this API key: {', '.join(available) or 'none'}"
+        )
 
     def get_chat_completions_url(self):
         url = self.llm_api_url
