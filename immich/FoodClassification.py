@@ -4,6 +4,8 @@ import requests
 import base64
 import json
 
+HTTP_TIMEOUT_SECONDS = 300
+
 class ImmichFoodClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
@@ -40,9 +42,9 @@ class ImmichFoodClassification(FlowFileTransform):
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
-    IMMICH_READ_ONLY_TOKEN = PropertyDescriptor(
-        name="Immich Read-Only Token",
-        description="Read-only token for Immich API",
+    IMMICH_TOKEN = PropertyDescriptor(
+        name="Immich Token",
+        description="Immich API key; needs asset.view, album.read and albumAsset.create permissions",
         required=True,
         sensitive=True,
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
@@ -56,6 +58,13 @@ class ImmichFoodClassification(FlowFileTransform):
         expression_language_scope=ExpressionLanguageScope.FLOWFILE_ATTRIBUTES
     )
 
+    ALBUM_NAME = PropertyDescriptor(
+        name="Album Name",
+        description="Name of the Immich album that food images are added to; resolved to an album ID when the processor is scheduled",
+        required=True,
+        validators=[StandardValidators.NON_EMPTY_VALIDATOR]
+    )
+
     def __init__(self, **kwargs):
         pass
 
@@ -66,7 +75,8 @@ class ImmichFoodClassification(FlowFileTransform):
             self.LLM_MODEL_NAME,
             self.LLM_PROMPT,
             self.IMMICH_API_ENDPOINT,
-            self.IMMICH_READ_ONLY_TOKEN,
+            self.IMMICH_TOKEN,
+            self.ALBUM_NAME,
         ]
 
     def onScheduled(self, context):
@@ -75,14 +85,15 @@ class ImmichFoodClassification(FlowFileTransform):
         self.llm_model_name = context.getProperty(self.LLM_MODEL_NAME).getValue()
         self.llm_prompt = context.getProperty(self.LLM_PROMPT).getValue()
         self.immich_api_endpoint = context.getProperty(self.IMMICH_API_ENDPOINT).evaluateAttributeExpressions().getValue().rstrip('/')
-        self.immich_read_only_token = context.getProperty(self.IMMICH_READ_ONLY_TOKEN).getValue()
+        self.immich_token = context.getProperty(self.IMMICH_TOKEN).getValue()
         self.album_name = context.getProperty(self.ALBUM_NAME).getValue()
         self.album_id = self.resolve_album_id(self.album_name)
 
     def resolve_album_id(self, album_name):
         response = requests.get(
             f"{self.immich_api_endpoint}/api/albums",
-            headers={"x-api-key": self.immich_read_only_token}
+            headers={"x-api-key": self.immich_token},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         albums = response.json()
@@ -113,6 +124,7 @@ class ImmichFoodClassification(FlowFileTransform):
                 "Content-Type": "application/json",
             },
             json={"model": self.llm_model_name, "messages": messages, "stream": False},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"].get("content")
@@ -125,7 +137,8 @@ class ImmichFoodClassification(FlowFileTransform):
         response = requests.get(
             f"{self.immich_api_endpoint}/api/assets/{asset_id}/thumbnail",
             params={"size": "preview"},
-            headers={"x-api-key": self.immich_read_only_token}
+            headers={"x-api-key": self.immich_token},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         return response.content
@@ -133,8 +146,9 @@ class ImmichFoodClassification(FlowFileTransform):
     def add_asset_to_album(self, asset_id):
         response = requests.post(
             f"{self.immich_api_endpoint}/api/albums/{self.album_id}/assets",
-            headers={"x-api-key": self.immich_read_only_token},
-            json={"assetIds": [asset_id]}
+            headers={"x-api-key": self.immich_token},
+            json={"assetIds": [asset_id]},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         return response.json()
@@ -151,16 +165,30 @@ class ImmichFoodClassification(FlowFileTransform):
 
             image_bytes = self.pull_asset_preview(asset_id)
             image_bytes_base64 = base64.b64encode(image_bytes).decode("utf-8")
-            classification_result = self.classify_image_as_food(image_bytes_base64)
-            
-            if classification_result.strip().lower() == 'yes':
+            model_response = self.classify_image_as_food(image_bytes_base64)
+            is_food = model_response.strip().lower() == 'yes'
+
+            if is_food:
                 self.add_asset_to_album(asset_id)
+
+            result = {
+                "asset_id": asset_id,
+                "asset_file_name": asset_file_name,
+                "model": self.llm_model_name,
+                "prompt": self.llm_prompt,
+                "model_response": model_response,
+                "classification_result": is_food,
+                "added_to_album": is_food,
+                "album_name": self.album_name,
+                "album_id": self.album_id,
+            }
             # Attributes can only be set via the result; the input flowfile is read-only
             return FlowFileTransformResult(
                 relationship="success",
-                contents=classification_result,
+                contents=json.dumps(result, indent=2),
                 attributes={
-                    "classification.result": classification_result,
+                    "mime.type": "application/json",
+                    "classification.result": str(is_food).lower(),
                     "classification.model": self.llm_model_name,
                 },
             )
