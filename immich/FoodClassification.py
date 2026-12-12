@@ -7,7 +7,7 @@ import requests
 
 HTTP_TIMEOUT_SECONDS = 300
 
-class ImmichFoodClassification(FlowFileTransform):
+class ImmichClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
@@ -61,7 +61,7 @@ class ImmichFoodClassification(FlowFileTransform):
 
     ALBUM_NAME = PropertyDescriptor(
         name="Album Name",
-        description="Name of the Immich album that food images are added to; resolved to an album ID when the processor is scheduled",
+        description="Name of the Immich album that images are added to; resolved to an album ID when the processor is scheduled",
         required=True,
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
@@ -113,7 +113,7 @@ class ImmichFoodClassification(FlowFileTransform):
             url = f"{url}/chat/completions"
         return url
 
-    def classify_image_as_food(self, base_64_img):
+    def classify_image(self, base_64_img):
         # OpenAI-compatible payload, as accepted by the LiteLLM proxy
         messages = [{
             "role": "user",
@@ -175,10 +175,10 @@ class ImmichFoodClassification(FlowFileTransform):
 
             image_bytes = self.pull_asset_preview(asset_id)
             image_bytes_base64 = base64.b64encode(image_bytes).decode("utf-8")
-            model_response = self.classify_image_as_food(image_bytes_base64)
-            is_food = model_response.strip().lower() == 'yes'
+            model_response = self.classify_image(image_bytes_base64)
+            classification_result = model_response.strip().lower() == 'yes'
 
-            album_response = self.add_asset_to_album(asset_id) if is_food else None
+            album_response = self.add_asset_to_album(asset_id) if classification_result else None
 
             result = {
                 "asset_id": asset_id,
@@ -186,8 +186,8 @@ class ImmichFoodClassification(FlowFileTransform):
                 "model": self.llm_model_name,
                 "prompt": self.llm_prompt,
                 "model_response": model_response,
-                "classification_result": is_food,
-                "added_to_album": is_food,
+                "classification_result": classification_result,
+                "added_to_album": classification_result,
                 "album_name": self.album_name,
                 "album_id": self.album_id,
                 "album_response": album_response,
@@ -198,7 +198,7 @@ class ImmichFoodClassification(FlowFileTransform):
                 contents=json.dumps(result, indent=2),
                 attributes={
                     "mime.type": "application/json",
-                    "classification.result": str(is_food).lower(),
+                    "classification.result": str(classification_result).lower(),
                     "classification.model": self.llm_model_name,
                 },
             )
@@ -210,7 +210,7 @@ class ImmichFoodClassification(FlowFileTransform):
             return self.fail(detail, asset_file_name)
 
     def fail(self, message, asset_file_name):
-        self.logger.error(f"ImmichFoodClassification failed for '{asset_file_name}': {message}")
+        self.logger.error(f"ImmichClassification failed for '{asset_file_name}': {message}")
         # Original content is kept unchanged on failure; error details go into attributes
         return FlowFileTransformResult(
             relationship="failure",
