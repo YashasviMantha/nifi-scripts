@@ -11,7 +11,7 @@ class ImmichClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.3-beta'
+        version = '0.0.4-beta'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -192,16 +192,27 @@ class ImmichClassification(FlowFileTransform):
                 "album_id": self.album_id,
                 "album_response": album_response,
             }
-            # Attributes can only be set via the result; the input flowfile is read-only
-            return FlowFileTransformResult(
-                relationship="success",
-                contents=json.dumps(result, indent=2),
-                attributes={
-                    "mime.type": "application/json",
-                    "classification.result": str(classification_result).lower(),
-                    "classification.model": self.llm_model_name,
-                },
-            )
+            if not classification_result:
+                return FlowFileTransformResult(
+                    relationship="no",
+                    contents=json.dumps(result, indent=2),
+                    attributes={
+                        "mime.type": "application/json",
+                        "classification.result": str(classification_result).lower(),
+                        "classification.model": self.llm_model_name,
+                    },
+                )
+            else:
+                # Attributes can only be set via the result; the input flowfile is read-only
+                return FlowFileTransformResult(
+                    relationship="yes",
+                    contents=json.dumps(result, indent=2),
+                    attributes={
+                        "mime.type": "application/json",
+                        "classification.result": str(classification_result).lower(),
+                        "classification.model": self.llm_model_name,
+                    },
+                )
         except Exception as e:
             detail = f"{type(e).__name__}: {e}"
             response = getattr(e, "response", None)
