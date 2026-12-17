@@ -12,7 +12,7 @@ class ImmichClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.5-beta'
+        version = '0.0.6-beta'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -195,9 +195,12 @@ class ImmichClassification(FlowFileTransform):
 
             album_response = self.add_asset_to_album(asset_id) if classification_result else None
 
-            result = {
-                "asset_id": asset_id,
-                "asset_file_name": asset_file_name,
+            # Output = input payload + one appended entry per stage, so yes/no can feed another ImmichClassification
+            classifications = flowfile_data.setdefault("classifications", [])
+            if not isinstance(classifications, list):
+                raise ValueError("'classifications' in input must be a list")
+            classifications.append({
+                "stage": len(classifications) + 1,
                 "model": self.llm_model_name,
                 "prompt": self.llm_prompt,
                 "model_response": model_response,
@@ -206,15 +209,18 @@ class ImmichClassification(FlowFileTransform):
                 "album_name": self.album_name,
                 "album_id": self.album_id,
                 "album_response": album_response,
-            }
+            })
             # Attributes can only be set via the result; the input flowfile is read-only
             return FlowFileTransformResult(
                 relationship="yes" if classification_result else "no",
-                contents=json.dumps(result, indent=2),
+                contents=json.dumps(flowfile_data, indent=2),
                 attributes={
                     "mime.type": "application/json",
+                    "immich.asset.id": asset_id,
                     "classification.result": str(classification_result).lower(),
                     "classification.model": self.llm_model_name,
+                    "classification.album": self.album_name,
+                    "classification.stage": str(len(classifications)),
                 },
             )
         except Exception as e:
