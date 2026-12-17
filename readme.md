@@ -6,4 +6,4 @@ This repo is a collection of all my scripts that I run on my home lab. Stuff tha
 
 
 - immich/FoodClassification: Triggers everytime a new photo is uploaded and detects automatically if the main subject in the photo is food. Then adds it to my food album.
-- 
+- misc/ClaudeUsage: Runs `claude -p /usage` as the NiFi OS user, adds the current session and current week percentages to the FlowFile, and writes them to an InfluxDB 2 bucket.

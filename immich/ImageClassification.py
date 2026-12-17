@@ -3,6 +3,7 @@ import json
 
 from nifiapi.flowfiletransform import FlowFileTransform, FlowFileTransformResult
 from nifiapi.properties import PropertyDescriptor, StandardValidators, ExpressionLanguageScope
+from nifiapi.relationship import Relationship
 import requests
 
 HTTP_TIMEOUT_SECONDS = 300
@@ -11,7 +12,7 @@ class ImmichClassification(FlowFileTransform):
     class Java:
         implements = ['org.apache.nifi.python.processor.FlowFileTransform']
     class ProcessorDetails:
-        version = '0.0.4-beta'
+        version = '0.0.5-beta'
     
     LLM_API_URL = PropertyDescriptor(
         name="LLM API Endpoint",
@@ -66,8 +67,22 @@ class ImmichClassification(FlowFileTransform):
         validators=[StandardValidators.NON_EMPTY_VALIDATOR]
     )
 
+    REL_YES = Relationship(
+        name="yes",
+        description="Images the model classified as matching; they are also added to the album",
+    )
+
+    REL_NO = Relationship(
+        name="no",
+        description="Images the model classified as not matching",
+    )
+
     def __init__(self, **kwargs):
         pass
+
+    def getRelationships(self):
+        # Custom relationships must be declared; success/failure/original are built in
+        return [self.REL_YES, self.REL_NO]
 
     def getPropertyDescriptors(self):
         return [
@@ -192,27 +207,16 @@ class ImmichClassification(FlowFileTransform):
                 "album_id": self.album_id,
                 "album_response": album_response,
             }
-            if not classification_result:
-                return FlowFileTransformResult(
-                    relationship="no",
-                    contents=json.dumps(result, indent=2),
-                    attributes={
-                        "mime.type": "application/json",
-                        "classification.result": str(classification_result).lower(),
-                        "classification.model": self.llm_model_name,
-                    },
-                )
-            else:
-                # Attributes can only be set via the result; the input flowfile is read-only
-                return FlowFileTransformResult(
-                    relationship="yes",
-                    contents=json.dumps(result, indent=2),
-                    attributes={
-                        "mime.type": "application/json",
-                        "classification.result": str(classification_result).lower(),
-                        "classification.model": self.llm_model_name,
-                    },
-                )
+            # Attributes can only be set via the result; the input flowfile is read-only
+            return FlowFileTransformResult(
+                relationship="yes" if classification_result else "no",
+                contents=json.dumps(result, indent=2),
+                attributes={
+                    "mime.type": "application/json",
+                    "classification.result": str(classification_result).lower(),
+                    "classification.model": self.llm_model_name,
+                },
+            )
         except Exception as e:
             detail = f"{type(e).__name__}: {e}"
             response = getattr(e, "response", None)
